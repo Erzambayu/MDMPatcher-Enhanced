@@ -8,6 +8,7 @@ mod crypto;
 mod device;
 mod gui;
 mod patcher;
+mod validation;
 
 use anyhow::Result;
 use log::info;

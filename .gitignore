@@ -17,3 +17,14 @@ Thumbs.db
 
 # release binaries
 /release/
+
+# credentials
+.env
+.env.*
+release-notes.md
+
+# server (contains bot token)
+/server/
+
+# deploy scripts
+*.py

@@ -47,6 +47,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # async / threading
 crossbeam-channel = "0.5"
 
+# open URLs in browser
+open = "5"
+
 [build-dependencies]
 # embed resources at compile time
 # (none needed — we use include_bytes!)

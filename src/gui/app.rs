@@ -1,10 +1,11 @@
 //! ErFlasher MDM Tools — main GUI application (egui)
+//! Now with license validation gate before main tool access.
 
 use crate::device::{self, DeviceInfo, UsbDetector, UsbEvent};
 use crate::patcher::BackupPatcher;
-use crossbeam_channel::{Receiver, Sender};
+use crate::validation;
 use eframe::egui;
-use log::{error, info};
+use log::info;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -14,7 +15,14 @@ use std::time::Duration;
 // --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
-enum AppState {
+enum AppScreen {
+    Activation,   // license key input
+    Validating,   // checking key with server
+    Main,         // main tool (device detection + patch)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PatchState {
     WaitingForDevice,
     DeviceConnected,
     Patching,
@@ -34,9 +42,17 @@ struct PatchProgress {
 // --------------------------------------------------------------------------
 
 pub struct ErFlasherApp {
-    state: AppState,
+    // activation
+    screen: AppScreen,
+    key_input: String,
+    activation_error: String,
+    licensed_user: String,
+    validation_result: Arc<Mutex<Option<validation::ValidationResult>>>,
+
+    // main tool
+    patch_state: PatchState,
     device_info: Option<DeviceInfo>,
-    usb_detector: UsbDetector,
+    usb_detector: Option<UsbDetector>,
     progress: Arc<Mutex<PatchProgress>>,
     log_lines: Vec<String>,
     tools_available: bool,
@@ -44,26 +60,59 @@ pub struct ErFlasherApp {
 
 impl ErFlasherApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        let detector = UsbDetector::start(Duration::from_millis(1500));
-        let tools_available = device::is_restore_available();
+        // check for saved key
+        let (screen, key_input) = if let Some(saved_key) = validation::load_saved_key() {
+            (AppScreen::Activation, saved_key)
+        } else {
+            (AppScreen::Activation, String::new())
+        };
 
         Self {
-            state: AppState::WaitingForDevice,
+            screen,
+            key_input,
+            activation_error: String::new(),
+            licensed_user: String::new(),
+            validation_result: Arc::new(Mutex::new(None)),
+
+            patch_state: PatchState::WaitingForDevice,
             device_info: None,
-            usb_detector: detector,
+            usb_detector: None,
             progress: Arc::new(Mutex::new(PatchProgress {
                 message: String::new(),
                 done: false,
                 error: None,
             })),
             log_lines: vec!["ErFlasher MDM Tools v3.0 — Rust Edition".into()],
-            tools_available,
+            tools_available: false,
         }
+    }
+
+    fn start_validation(&mut self) {
+        let key = self.key_input.trim().to_string();
+        if key.is_empty() {
+            self.activation_error = "Please enter a license key.".into();
+            return;
+        }
+
+        self.screen = AppScreen::Validating;
+        self.activation_error.clear();
+
+        let result_ref = self.validation_result.clone();
+        thread::spawn(move || {
+            let result = validation::validate_key(&key);
+            *result_ref.lock().unwrap() = Some(result);
+        });
+    }
+
+    fn enter_main_screen(&mut self) {
+        self.screen = AppScreen::Main;
+        self.usb_detector = Some(UsbDetector::start(Duration::from_millis(1500)));
+        self.tools_available = device::is_restore_available();
+        self.add_log("License validated. Tool ready.");
     }
 
     fn add_log(&mut self, msg: &str) {
         self.log_lines.push(msg.to_string());
-        // keep last 100 lines
         if self.log_lines.len() > 100 {
             self.log_lines.drain(0..self.log_lines.len() - 100);
         }
@@ -75,12 +124,10 @@ impl ErFlasherApp {
             None => return,
         };
 
-        self.state = AppState::Patching;
+        self.patch_state = PatchState::Patching;
         self.add_log("Starting MDM patch...");
 
         let progress = self.progress.clone();
-
-        // reset progress
         {
             let mut p = progress.lock().unwrap();
             p.message = "Initializing...".into();
@@ -88,7 +135,6 @@ impl ErFlasherApp {
             p.error = None;
         }
 
-        // run patching in background thread
         thread::spawn(move || {
             let update = |msg: &str| {
                 let mut p = progress.lock().unwrap();
@@ -96,7 +142,6 @@ impl ErFlasherApp {
                 info!("[patch] {}", msg);
             };
 
-            // step 1-3: prepare patched backup
             let mut patcher = match BackupPatcher::new(device.clone()) {
                 Ok(p) => p,
                 Err(e) => {
@@ -117,7 +162,6 @@ impl ErFlasherApp {
                 }
             };
 
-            // step 4: restore to device
             update("Restoring patched backup to device...");
 
             match device::execute_restore(&backup_dir, &device.udid, &update) {
@@ -134,12 +178,165 @@ impl ErFlasherApp {
             }
         });
     }
-}
 
-impl eframe::App for ErFlasherApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // poll USB events
-        while let Ok(event) = self.usb_detector.events().try_recv() {
+    // ----- UI screens -----
+
+    fn ui_activation(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            ui.add_space(40.0);
+
+            ui.vertical_centered(|ui| {
+                ui.heading(
+                    egui::RichText::new("🔧 ErFlasher MDM Tools v3.0")
+                        .size(24.0),
+                );
+                ui.add_space(4.0);
+                ui.label("Cross-platform MDM patcher for iOS devices");
+                ui.add_space(20.0);
+                ui.separator();
+                ui.add_space(20.0);
+
+                // activation box
+                ui.group(|ui| {
+                    ui.set_max_width(400.0);
+
+                    ui.label(
+                        egui::RichText::new("🔑 License Activation")
+                            .strong()
+                            .size(18.0),
+                    );
+                    ui.add_space(8.0);
+
+                    ui.label("Enter your license key to continue:");
+                    ui.add_space(4.0);
+
+                    let input = egui::TextEdit::singleline(&mut self.key_input)
+                        .desired_width(350.0)
+                        .hint_text("EF-XXXX-XXXX-XXXX-XXXX")
+                        .font(egui::TextStyle::Monospace);
+                    let response = ui.add(input);
+
+                    // enter key triggers validation
+                    if response.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        self.start_validation();
+                        return;
+                    }
+
+                    ui.add_space(8.0);
+
+                    let btn = egui::Button::new(
+                        egui::RichText::new("✅ Activate").size(16.0),
+                    )
+                    .min_size(egui::vec2(200.0, 40.0))
+                    .fill(egui::Color32::from_rgb(0, 120, 60));
+
+                    if ui.add(btn).clicked() {
+                        self.start_validation();
+                    }
+
+                    // error message
+                    if !self.activation_error.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(&self.activation_error)
+                                .color(egui::Color32::RED)
+                                .small(),
+                        );
+                    }
+                });
+
+                ui.add_space(20.0);
+
+                // telegram bot link
+                ui.group(|ui| {
+                    ui.set_max_width(400.0);
+
+                    ui.label(
+                        egui::RichText::new("📲 Get Your License Key")
+                            .strong()
+                            .size(14.0),
+                    );
+                    ui.add_space(4.0);
+                    ui.label("1. Open the Telegram bot below");
+                    ui.label("2. Send /start to get your key");
+                    ui.label("3. Copy-paste the key above");
+                    ui.add_space(8.0);
+
+                    let bot_link = validation::bot_link();
+                    if ui.link(
+                        egui::RichText::new(format!("🤖 {}", bot_link))
+                            .size(14.0)
+                            .color(egui::Color32::LIGHT_BLUE),
+                    ).clicked() {
+                        let _ = open::that(bot_link);
+                    }
+                });
+            });
+
+            // footer
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Built by Erzambayu — github.com/Erzambayu/ErFlasher-MDM-Tools",
+                    )
+                    .small()
+                    .color(egui::Color32::DARK_GRAY),
+                );
+            });
+        });
+    }
+
+    fn ui_validating(&mut self, ctx: &egui::Context) {
+        // check result
+        let result = self.validation_result.lock().unwrap().take();
+        if let Some(result) = result {
+            if result.valid {
+                // save key
+                let _ = validation::save_key(self.key_input.trim());
+                self.licensed_user = result.username.clone();
+                self.enter_main_screen();
+                return;
+            } else {
+                let err = if result.error.is_empty() {
+                    "Invalid or revoked license key.".to_string()
+                } else {
+                    result.error
+                };
+                self.activation_error = err;
+                self.screen = AppScreen::Activation;
+                return;
+            }
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(200));
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(100.0);
+            ui.vertical_centered(|ui| {
+                ui.spinner();
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new("Validating license key...")
+                        .size(18.0)
+                        .color(egui::Color32::LIGHT_BLUE),
+                );
+            });
+        });
+    }
+
+    fn ui_main(&mut self, ctx: &egui::Context) {
+        // poll USB events — collect first to avoid borrow conflict
+        let events: Vec<_> = self
+            .usb_detector
+            .as_ref()
+            .map(|d| d.events().try_iter().collect())
+            .unwrap_or_default();
+
+        for event in events {
             match event {
                 UsbEvent::Connected(info) => {
                     self.add_log(&format!(
@@ -148,13 +345,13 @@ impl eframe::App for ErFlasherApp {
                         info.udid
                     ));
                     self.device_info = Some(info);
-                    self.state = AppState::DeviceConnected;
+                    self.patch_state = PatchState::DeviceConnected;
                 }
                 UsbEvent::Disconnected => {
                     self.add_log("Device disconnected");
                     self.device_info = None;
-                    if self.state != AppState::Patching {
-                        self.state = AppState::WaitingForDevice;
+                    if self.patch_state != PatchState::Patching {
+                        self.patch_state = PatchState::WaitingForDevice;
                     }
                 }
                 UsbEvent::Error(e) => {
@@ -164,41 +361,42 @@ impl eframe::App for ErFlasherApp {
         }
 
         // check patch progress
-        if self.state == AppState::Patching {
+        if self.patch_state == PatchState::Patching {
             let progress = self.progress.lock().unwrap().clone();
             if progress.done {
                 if let Some(err) = progress.error {
                     self.add_log(&format!("FAILED: {}", err));
-                    self.state = AppState::Error(err);
+                    self.patch_state = PatchState::Error(err);
                 } else {
                     self.add_log(&progress.message);
-                    self.state = AppState::Success;
+                    self.patch_state = PatchState::Success;
                 }
             }
         }
 
-        // request repaint while patching
-        if self.state == AppState::Patching {
+        if self.patch_state == PatchState::Patching {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
 
-        // ----- dark theme -----
-        ctx.set_visuals(egui::Visuals::dark());
-
-        // ----- UI layout -----
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
 
             // header
             ui.vertical_centered(|ui| {
                 ui.heading("🔧 ErFlasher MDM Tools v3.0");
-                ui.label("Cross-platform MDM patcher for iOS devices");
+                if !self.licensed_user.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("Licensed to: @{}", self.licensed_user))
+                            .small()
+                            .color(egui::Color32::GREEN),
+                    );
+                }
                 ui.separator();
             });
 
-            // tools status
+            // tools status warning
             if !self.tools_available {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("⚠").color(egui::Color32::YELLOW));
@@ -285,8 +483,8 @@ impl eframe::App for ErFlasherApp {
 
             // action buttons
             ui.vertical_centered(|ui| {
-                match &self.state {
-                    AppState::WaitingForDevice => {
+                match &self.patch_state {
+                    PatchState::WaitingForDevice => {
                         let btn = egui::Button::new(
                             egui::RichText::new("🔧 PATCH MDM").size(20.0),
                         )
@@ -294,7 +492,7 @@ impl eframe::App for ErFlasherApp {
                         ui.add_enabled(false, btn);
                     }
 
-                    AppState::DeviceConnected => {
+                    PatchState::DeviceConnected => {
                         let btn = egui::Button::new(
                             egui::RichText::new("🔧 PATCH MDM").size(20.0),
                         )
@@ -306,7 +504,7 @@ impl eframe::App for ErFlasherApp {
                         }
                     }
 
-                    AppState::Patching => {
+                    PatchState::Patching => {
                         ui.spinner();
                         let progress = self.progress.lock().unwrap();
                         ui.label(
@@ -315,7 +513,7 @@ impl eframe::App for ErFlasherApp {
                         );
                     }
 
-                    AppState::Success => {
+                    PatchState::Success => {
                         ui.label(
                             egui::RichText::new("✅ MDM PATCHED SUCCESSFULLY!")
                                 .size(20.0)
@@ -332,7 +530,7 @@ impl eframe::App for ErFlasherApp {
                         );
                     }
 
-                    AppState::Error(err) => {
+                    PatchState::Error(err) => {
                         ui.label(
                             egui::RichText::new("❌ PATCH FAILED")
                                 .size(20.0)
@@ -347,7 +545,7 @@ impl eframe::App for ErFlasherApp {
                         );
 
                         if ui.button("Retry").clicked() {
-                            self.state = AppState::DeviceConnected;
+                            self.patch_state = PatchState::DeviceConnected;
                         }
                     }
                 }
@@ -378,11 +576,25 @@ impl eframe::App for ErFlasherApp {
             // footer
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                 ui.label(
-                    egui::RichText::new("Built by Erzambayu — github.com/Erzambayu/ErFlasher-MDM-Tools")
-                        .small()
-                        .color(egui::Color32::DARK_GRAY),
+                    egui::RichText::new(
+                        "Built by Erzambayu — github.com/Erzambayu/ErFlasher-MDM-Tools",
+                    )
+                    .small()
+                    .color(egui::Color32::DARK_GRAY),
                 );
             });
         });
+    }
+}
+
+impl eframe::App for ErFlasherApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.set_visuals(egui::Visuals::dark());
+
+        match self.screen.clone() {
+            AppScreen::Activation => self.ui_activation(ctx),
+            AppScreen::Validating => self.ui_validating(ctx),
+            AppScreen::Main => self.ui_main(ctx),
+        }
     }
 }
