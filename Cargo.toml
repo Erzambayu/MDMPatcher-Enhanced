@@ -1,0 +1,67 @@
+[package]
+name = "erflasher-mdm-tools"
+version = "3.0.0"
+edition = "2021"
+authors = ["Erzambayu"]
+description = "ErFlasher MDM Tools — cross-platform MDM patcher for iOS devices"
+license = "MIT"
+repository = "https://github.com/Erzambayu/ErFlasher-MDM-Tools"
+
+[dependencies]
+# crypto
+aes = "0.8"
+cbc = "0.1"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+
+# plist parsing
+plist = "1.7"
+
+# archive extraction
+zip = "2.2"
+
+# temp files
+tempfile = "3.12"
+
+# error handling
+anyhow = "1.0"
+thiserror = "1.0"
+
+# serialization
+serde = { version = "1.0", features = ["derive"] }
+
+# logging
+log = "0.4"
+env_logger = "0.11"
+
+# GUI
+eframe = "0.28"
+egui = "0.28"
+egui_extras = "0.28"
+
+# image (for app icon)
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# async / threading
+crossbeam-channel = "0.5"
+
+[build-dependencies]
+# embed resources at compile time
+# (none needed — we use include_bytes!)
+
+[profile.release]
+opt-level = "z"       # optimize for size
+lto = true            # link-time optimization
+codegen-units = 1     # single codegen unit for better optimization
+strip = true          # strip debug symbols
+panic = "abort"       # smaller binary
+
+# windows: hide console window in release
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["wincon"] }
+
+[[bin]]
+name = "erflasher-mdm-tools"
+path = "src/main.rs"
